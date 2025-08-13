@@ -1,0 +1,126 @@
+WhatsUp Gold → FastAPI (exporter) → Prometheus → Grafana
+0) Prereqs
+You have a FastAPI service that can call WUG’s REST API.
+
+Python 3.10+, Prometheus, Grafana reachable on the same network.
+
+WUG API base URL + credentials.
+
+1) Install deps
+bash
+Copy
+Edit
+pip install fastapi uvicorn prometheus_client requests
+2) Expose Prometheus metrics from FastAPI
+Add a /metrics endpoint that pulls WUG and emits Prometheus text format.
+
+python
+Copy
+Edit
+# app.py
+import os, time, requests
+from fastapi import FastAPI, Response
+from prometheus_client import Gauge, Summary, generate_latest, CONTENT_TYPE_LATEST
+
+app = FastAPI()
+
+WUG_URL  = os.getenv("WUG_URL", "https://wug-server/api/v1")
+WUG_USER = os.getenv("WUG_USER", "apiuser")
+WUG_PASS = os.getenv("WUG_PASS", "apipass")
+
+scrape_seconds = Summary("wug_scrape_seconds", "Time spent scraping WUG")
+device_status  = Gauge("wug_device_status", "1=Up, 0=Down", ["device","ip"])
+alerts_total   = Gauge("wug_active_alerts", "Active alerts total")
+
+def fetch_devices():
+    r = requests.get(f"{WUG_URL}/devices", auth=(WUG_USER, WUG_PASS), timeout=15, verify=False)
+    r.raise_for_status()
+    return r.json().get("devices", [])
+
+def fetch_alerts():
+    r = requests.get(f"{WUG_URL}/alerts/active", auth=(WUG_USER, WUG_PASS), timeout=15, verify=False)
+    r.raise_for_status()
+    return r.json().get("alerts", [])
+
+@scrape_seconds.time()
+def collect():
+    # clear old labelsets to avoid stale cardinality
+    device_status.clear()
+    alerts_total.set(0)
+
+    devices = fetch_devices()
+    for d in devices:
+        up = 1 if str(d.get("status","")).lower() == "up" else 0
+        device_status.labels(device=d.get("name","unknown"), ip=d.get("ip","")).set(up)
+
+    alerts_total.set(len(fetch_alerts()))
+
+@app.get("/metrics")
+def metrics():
+    try:
+        collect()
+    except Exception:
+        # Fail "open": still expose registry so Prometheus doesn't break
+        pass
+    return Response(generate_latest(), media_type=CONTENT_TYPE_LATEST)
+If WUG uses a self-signed cert, keep verify=False during testing; for prod, supply a CA bundle via REQUESTS_CA_BUNDLE=/path/to/ca.pem.
+
+3) Run FastAPI
+bash
+Copy
+Edit
+export WUG_URL="https://wug-server/api/v1"
+export WUG_USER="apiuser"
+export WUG_PASS="apipass"
+uvicorn app:app --host 0.0.0.0 --port 8000
+Quick check:
+
+bash
+Copy
+Edit
+curl -s http://localhost:8000/metrics | head
+4) Point Prometheus at FastAPI
+prometheus.yml
+
+yaml
+Copy
+Edit
+scrape_configs:
+  - job_name: "wug_fastapi"
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["fastapi-hostname-or-ip:8000"]
+    scrape_interval: 30s
+    scrape_timeout: 20s
+Reload Prometheus and confirm target is UP at /targets.
+
+5) Add Prometheus to Grafana
+Grafana → Connections → Add data source → Prometheus → URL http://<prometheus-host>:9090 → Save & test.
+
+6) Build quick panels (PromQL)
+Devices Up (count)
+sum(wug_device_status)
+
+Devices Down (count)
+sum(1 - wug_device_status)
+
+Down devices by name (table)
+wug_device_status == 0
+
+Active alerts
+wug_active_alerts
+
+Scrape duration (p95)
+histogram_quantile(0.95, rate(wug_scrape_seconds_sum[5m]) / rate(wug_scrape_seconds_count[5m]))
+(or just use wug_scrape_seconds if Summary without buckets)
+
+7) Ops tips
+Keep label sets small (e.g., device, ip). Avoid high-cardinality labels.
+
+Cache heavy API calls (e.g., only refetch inside /metrics, not per request elsewhere).
+
+Align Prometheus scrape_interval with WUG API rate limits.
+
+Secure: run behind TLS/reverse proxy or bind to internal networks.
+
+Done. This is production-ready enough to iterate.
